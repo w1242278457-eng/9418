@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/codong-lang/codong/engine/goirgen"
 	"github.com/codong-lang/codong/engine/lexer"
 	"github.com/codong-lang/codong/engine/parser"
+	"github.com/codong-lang/codong/stdlib/codongerror"
 )
 
 // goModTemplate is the minimal go.mod template for all Codong programs.
@@ -64,10 +67,10 @@ func RunWithArgs(codFile string, args []string) error {
 	goSource, parseErrors := compile(string(source), sourceDir)
 	if len(parseErrors) > 0 {
 		for _, e := range parseErrors {
-			fmt.Printf("[E1001_SYNTAX_ERROR] %s\n", e)
-			fmt.Println("  fix: check syntax")
+			formatted := formatParseError(e, string(source))
+			fmt.Println(formatted)
 		}
-		return fmt.Errorf("parse errors")
+		os.Exit(1)
 	}
 
 	// Check compilation cache
@@ -108,9 +111,10 @@ func Build(codFile, outputPath string, static bool) error {
 	goSource, parseErrors := compile(string(source), sourceDir)
 	if len(parseErrors) > 0 {
 		for _, e := range parseErrors {
-			fmt.Fprintln(os.Stderr, e)
+			formatted := formatParseError(e, string(source))
+			fmt.Fprintln(os.Stderr, formatted)
 		}
-		return fmt.Errorf("parse errors")
+		os.Exit(1)
 	}
 
 	return buildGoSource(goSource, outputPath, static)
@@ -360,16 +364,47 @@ func translateRuntimePanic(stderr string) string {
 	return s
 }
 
-// translateGoError converts Go compiler errors to Codong error format.
-func translateGoError(stderr string) string {
-	type codongError struct {
-		Code    string `json:"code"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Fix     string `json:"fix"`
-		Retry   bool   `json:"retry"`
+// formatParseError parses and formats a parser error with context.
+func formatParseError(errStr, source string) string {
+	parseErr := &codongerror.ParseError{
+		Line:    1,
+		Column:  1,
+		Message: errStr,
 	}
 
+	// Parse line number from error string
+	lineRe := regexp.MustCompile(`line (\d+)`)
+	if matches := lineRe.FindStringSubmatch(errStr); len(matches) > 1 {
+		if lineNum, err := strconv.Atoi(matches[1]); err == nil {
+			parseErr.Line = lineNum
+		}
+	}
+
+	// Extract source line
+	lines := strings.Split(source, "\n")
+	if parseErr.Line >= 1 && parseErr.Line <= len(lines) {
+		parseErr.SourceLine = lines[parseErr.Line-1]
+	}
+
+	// Parse expected/got
+	expectedRe := regexp.MustCompile(`expected ([^,]+), got ([^)]+)`)
+	if matches := expectedRe.FindStringSubmatch(errStr); len(matches) > 2 {
+		parseErr.Expected = matches[1]
+		parseErr.Got = matches[2]
+	}
+
+	// Clean up message - remove "line X: " prefix
+	msg := errStr
+	if idx := strings.Index(msg, ": "); idx != -1 {
+		msg = strings.TrimSpace(msg[idx+1:])
+	}
+	parseErr.Message = msg
+
+	return codongerror.FormatParseError(parseErr)
+}
+
+// translateGoError converts Go compiler errors to Codong error format.
+func translateGoError(stderr string) string {
 	for _, line := range strings.Split(stderr, "\n") {
 		// Skip non-error lines
 		if !strings.Contains(line, "main.go:") {
@@ -377,84 +412,80 @@ func translateGoError(stderr string) string {
 		}
 
 		// Extract error message: "./main.go:123:45: error message here"
-		// Find the third colon (after file:line:col)
-		idx := 0
-		colons := 0
-		for i, c := range line {
-			if c == ':' {
-				colons++
-				if colons == 3 {
-					idx = i + 1
-					break
-				}
-			}
+		// Parse line:col from Go error format
+		lineColRe := regexp.MustCompile(`main\.go:(\d+):(\d+):\s*(.+)`)
+		matches := lineColRe.FindStringSubmatch(line)
+		if len(matches) < 4 {
+			continue
 		}
-		if idx == 0 { continue }
-		msg := strings.TrimSpace(line[idx:])
 
-		var ce codongError
-		ce.Error = "runtime"
-		ce.Retry = false
+		lineNum, _ := strconv.Atoi(matches[1])
+		colNum, _ := strconv.Atoi(matches[2])
+		msg := strings.TrimSpace(matches[3])
+
+		runtimeErr := &codongerror.RuntimeError{
+			Line:   lineNum,
+			Column: colNum,
+		}
 
 		switch {
 		case strings.Contains(msg, "undefined:"):
 			varName := strings.TrimSpace(strings.TrimPrefix(msg, "undefined:"))
 			// Check for common user mistakes
 			if varName == "_len" || varName == "len" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "len() is not a Codong function. Use .len() method instead"
-				ce.Fix = "use items.len() instead of len(items)"
+				runtimeErr.Code = codongerror.E1004_UNDEFINED_FUNC
+				runtimeErr.Message = "len() is not a Codong function. Use .len() method instead"
+				runtimeErr.Fix = "use items.len() instead of len(items)"
 			} else if varName == "console" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "console.log() is not a Codong function"
-				ce.Fix = "use print() instead: print(\"your message\")"
+				runtimeErr.Code = codongerror.E1004_UNDEFINED_FUNC
+				runtimeErr.Message = "console.log() is not a Codong function"
+				runtimeErr.Fix = "use print() instead: print(\"your message\")"
 			} else if varName == "log" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "log() is not a Codong function"
-				ce.Fix = "use print() instead: print(\"your message\")"
+				runtimeErr.Code = codongerror.E1004_UNDEFINED_FUNC
+				runtimeErr.Message = "log() is not a Codong function"
+				runtimeErr.Fix = "use print() instead: print(\"your message\")"
 			} else {
-				ce.Code = "E1003_UNDEFINED_VAR"
-				ce.Message = fmt.Sprintf("variable '%s' is not defined", varName)
-				ce.Fix = fmt.Sprintf("declare %s before using it: %s = value", varName, varName)
+				runtimeErr.Code = codongerror.E1003_UNDEFINED_VAR
+				runtimeErr.VarName = varName
+				runtimeErr.Message = fmt.Sprintf("variable '%s' is not defined", varName)
+				runtimeErr.Fix = fmt.Sprintf("declare %s before using it: %s = value", varName, varName)
 			}
 
 		case strings.Contains(msg, "declared and not used:"):
 			varName := strings.TrimSpace(strings.TrimPrefix(msg, "declared and not used:"))
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = fmt.Sprintf("variable '%s' is declared but never used", varName)
-			ce.Fix = fmt.Sprintf("use or remove the variable '%s'", varName)
+			runtimeErr.Code = codongerror.E1001_SYNTAX_ERROR
+			runtimeErr.Message = fmt.Sprintf("variable '%s' is declared but never used", varName)
+			runtimeErr.Fix = fmt.Sprintf("use or remove the variable '%s'", varName)
 
 		case strings.Contains(msg, "cannot use _ as value"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "invalid use of _ identifier"
-			ce.Fix = "use a named variable instead"
+			runtimeErr.Code = codongerror.E1001_SYNTAX_ERROR
+			runtimeErr.Message = "invalid use of _ identifier"
+			runtimeErr.Fix = "use a named variable instead"
 
 		case strings.Contains(msg, "use of untyped nil"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "invalid nil assignment"
-			ce.Fix = "check the expression"
+			runtimeErr.Code = codongerror.E1001_SYNTAX_ERROR
+			runtimeErr.Message = "invalid nil assignment"
+			runtimeErr.Fix = "check the expression"
 
 		case strings.Contains(msg, "len (built-in) must be called"):
-			ce.Code = "E1004_UNDEFINED_FUNC"
-			ce.Message = "len() is not a Codong function. Use .len() method instead"
-			ce.Fix = "use items.len() instead of len(items)"
+			runtimeErr.Code = codongerror.E1004_UNDEFINED_FUNC
+			runtimeErr.Message = "len() is not a Codong function. Use .len() method instead"
+			runtimeErr.Fix = "use items.len() instead of len(items)"
 
 		case strings.Contains(msg, "too many return values"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "nested try/catch error propagation"
-			ce.Fix = "simplify error handling"
+			runtimeErr.Code = codongerror.E1001_SYNTAX_ERROR
+			runtimeErr.Message = "nested try/catch error propagation"
+			runtimeErr.Fix = "simplify error handling"
 
 		default:
-			continue
+			// For unrecognized errors, show the original message
+			runtimeErr.Code = codongerror.E1001_SYNTAX_ERROR
+			runtimeErr.Message = msg
 		}
 
-		s := fmt.Sprintf("[%s] %s\n", ce.Code, ce.Message)
-		if ce.Fix != "" {
-			s += fmt.Sprintf("  fix: %s\n", ce.Fix)
-		}
-		return s
+		return codongerror.FormatRuntimeError(runtimeErr)
 	}
 
-	// If no pattern matched, return original
+	// If no pattern matched, return original with some context
 	return stderr
 }
