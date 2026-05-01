@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/codong-lang/codong/engine/goirgen"
 	"github.com/codong-lang/codong/engine/lexer"
 	"github.com/codong-lang/codong/engine/parser"
+	"github.com/codong-lang/codong/stdlib/codongerror"
 )
 
 // goModTemplate is the minimal go.mod template for all Codong programs.
@@ -64,10 +67,10 @@ func RunWithArgs(codFile string, args []string) error {
 	goSource, parseErrors := compile(string(source), sourceDir)
 	if len(parseErrors) > 0 {
 		for _, e := range parseErrors {
-			fmt.Printf("[E1001_SYNTAX_ERROR] %s\n", e)
-			fmt.Println("  fix: check syntax")
+			formatted := formatParseError(e, string(source))
+			fmt.Println(formatted)
 		}
-		return fmt.Errorf("parse errors")
+		os.Exit(1)
 	}
 
 	// Check compilation cache
@@ -108,9 +111,10 @@ func Build(codFile, outputPath string, static bool) error {
 	goSource, parseErrors := compile(string(source), sourceDir)
 	if len(parseErrors) > 0 {
 		for _, e := range parseErrors {
-			fmt.Fprintln(os.Stderr, e)
+			formatted := formatParseError(e, string(source))
+			fmt.Fprintln(os.Stderr, formatted)
 		}
-		return fmt.Errorf("parse errors")
+		os.Exit(1)
 	}
 
 	return buildGoSource(goSource, outputPath, static)
@@ -268,10 +272,8 @@ func execInDirWithArgs(dir, goSource, mode string, args []string, extra ...strin
 			// Check for runtime panics and convert to Codong errors
 			if strings.Contains(stderr, "goroutine") && strings.Contains(stderr, "panic") {
 				codongErr := translateRuntimePanic(stderr)
-				if codongErr != "" {
-					fmt.Print(codongErr)
-					os.Exit(1)
-				}
+				fmt.Print(codongErr)
+				os.Exit(1)
 			}
 			// If stderr is empty or only contains "exit status N" from go run,
 			// the program already handled the error output
@@ -280,8 +282,8 @@ func execInDirWithArgs(dir, goSource, mode string, args []string, extra ...strin
 			if trimmed == "" || strings.HasPrefix(trimmed, "exit status") {
 				os.Exit(1)
 			}
-			// Runtime error — pass through
-			fmt.Fprint(os.Stderr, stderrBuf.String())
+			// Use fallback format for any remaining errors (never pass raw Go errors)
+			fmt.Print(codongerror.FormatFallbackError(trimmed))
 			os.Exit(1)
 		}
 		// Success — pass through any stderr (like server listening messages)
@@ -323,138 +325,88 @@ func execInDirWithArgs(dir, goSource, mode string, args []string, extra ...strin
 }
 
 // translateRuntimePanic converts Go runtime panics to Codong error format.
+// Uses unified three-section format and never returns empty string.
 func translateRuntimePanic(stderr string) string {
-	type codongError struct {
-		Code    string `json:"code"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Fix     string `json:"fix"`
-		Retry   bool   `json:"retry"`
-	}
-
-	var ce codongError
-	ce.Error = "runtime"
-	ce.Retry = false
+	var code, message, fix string
 
 	switch {
 	case strings.Contains(stderr, "interface conversion") && strings.Contains(stderr, "func("):
-		ce.Code = "E1004_UNDEFINED_FUNC"
-		ce.Message = "attempted to call a non-function value"
-		ce.Fix = "ensure the value is a function before calling it"
+		code = codongerror.E1004_UNDEFINED_FUNC
+		message = "attempted to call a non-function value"
+		fix = "ensure the value is a function before calling it"
 	case strings.Contains(stderr, "runtime: goroutine stack exceeds"):
-		ce.Code = "E9002_STACK_OVERFLOW"
-		ce.Message = "maximum call stack exceeded"
-		ce.Fix = "check for infinite recursion or add a base case"
+		code = codongerror.E9002_STACK_OVERFLOW
+		message = "maximum call stack exceeded"
+		fix = "check for infinite recursion or add a base case"
 	case strings.Contains(stderr, "index out of range"):
-		ce.Code = "E1005_INDEX_ERROR"
-		ce.Message = "list index out of bounds"
-		ce.Fix = "check the list length before accessing by index"
+		code = codongerror.E1006_INDEX_ERROR
+		message = "list index out of bounds"
+		fix = "check the list length before accessing by index"
+	case strings.Contains(stderr, "integer divide by zero"):
+		code = codongerror.E9003_PANIC
+		message = "division by zero"
+		fix = "ensure divisor is not zero before division"
+	case strings.Contains(stderr, "nil pointer dereference"):
+		code = codongerror.E9003_PANIC
+		message = "nil pointer dereference"
+		fix = "check if value is null before accessing"
 	default:
-		return ""
+		// Use fallback format for unrecognized panics
+		return codongerror.FormatFallbackError("runtime panic: " + extractFirstLine(stderr))
 	}
 
-	s := fmt.Sprintf("[%s] %s\n", ce.Code, ce.Message)
-	if ce.Fix != "" {
-		s += fmt.Sprintf("  fix: %s\n", ce.Fix)
+	return codongerror.FormatThreeSection(
+		code,
+		codongerror.ErrorTypeDescription(code),
+		message,
+		0, 1,
+		"",
+		fix,
+	)
+}
+
+// extractFirstLine extracts the first meaningful line from a multi-line string.
+func extractFirstLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "goroutine") && !strings.HasPrefix(trimmed, "created by") {
+			return trimmed
+		}
 	}
 	return s
 }
 
-// translateGoError converts Go compiler errors to Codong error format.
-func translateGoError(stderr string) string {
-	type codongError struct {
-		Code    string `json:"code"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Fix     string `json:"fix"`
-		Retry   bool   `json:"retry"`
-	}
+// formatParseError parses and formats a parser error with context.
+// Uses the unified three-section format.
+func formatParseError(errStr, source string) string {
+	info := codongerror.ParseParserError(errStr)
+	sourceLine := codongerror.ExtractLineFromSource(source, info.Line)
+	return codongerror.FormatThreeSection(
+		info.ErrorCode,
+		info.ErrorType,
+		info.Message,
+		info.Line,
+		info.Column,
+		sourceLine,
+		info.FixSuggestion,
+	)
+}
 
+// translateGoError converts Go compiler errors to Codong error format.
+// Always returns a formatted Codong-formatted error, never raw Go errors.
+func translateGoError(stderr string) string {
+	// Find the first meaningful error line
 	for _, line := range strings.Split(stderr, "\n") {
 		// Skip non-error lines
 		if !strings.Contains(line, "main.go:") {
 			continue
 		}
 
-		// Extract error message: "./main.go:123:45: error message here"
-		// Find the third colon (after file:line:col)
-		idx := 0
-		colons := 0
-		for i, c := range line {
-			if c == ':' {
-				colons++
-				if colons == 3 {
-					idx = i + 1
-					break
-				}
-			}
-		}
-		if idx == 0 { continue }
-		msg := strings.TrimSpace(line[idx:])
-
-		var ce codongError
-		ce.Error = "runtime"
-		ce.Retry = false
-
-		switch {
-		case strings.Contains(msg, "undefined:"):
-			varName := strings.TrimSpace(strings.TrimPrefix(msg, "undefined:"))
-			// Check for common user mistakes
-			if varName == "_len" || varName == "len" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "len() is not a Codong function. Use .len() method instead"
-				ce.Fix = "use items.len() instead of len(items)"
-			} else if varName == "console" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "console.log() is not a Codong function"
-				ce.Fix = "use print() instead: print(\"your message\")"
-			} else if varName == "log" {
-				ce.Code = "E1004_UNDEFINED_FUNC"
-				ce.Message = "log() is not a Codong function"
-				ce.Fix = "use print() instead: print(\"your message\")"
-			} else {
-				ce.Code = "E1003_UNDEFINED_VAR"
-				ce.Message = fmt.Sprintf("variable '%s' is not defined", varName)
-				ce.Fix = fmt.Sprintf("declare %s before using it: %s = value", varName, varName)
-			}
-
-		case strings.Contains(msg, "declared and not used:"):
-			varName := strings.TrimSpace(strings.TrimPrefix(msg, "declared and not used:"))
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = fmt.Sprintf("variable '%s' is declared but never used", varName)
-			ce.Fix = fmt.Sprintf("use or remove the variable '%s'", varName)
-
-		case strings.Contains(msg, "cannot use _ as value"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "invalid use of _ identifier"
-			ce.Fix = "use a named variable instead"
-
-		case strings.Contains(msg, "use of untyped nil"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "invalid nil assignment"
-			ce.Fix = "check the expression"
-
-		case strings.Contains(msg, "len (built-in) must be called"):
-			ce.Code = "E1004_UNDEFINED_FUNC"
-			ce.Message = "len() is not a Codong function. Use .len() method instead"
-			ce.Fix = "use items.len() instead of len(items)"
-
-		case strings.Contains(msg, "too many return values"):
-			ce.Code = "E1001_SYNTAX_ERROR"
-			ce.Message = "nested try/catch error propagation"
-			ce.Fix = "simplify error handling"
-
-		default:
-			continue
-		}
-
-		s := fmt.Sprintf("[%s] %s\n", ce.Code, ce.Message)
-		if ce.Fix != "" {
-			s += fmt.Sprintf("  fix: %s\n", ce.Fix)
-		}
-		return s
+		// Use the new FormatGoCompileError function
+		return codongerror.FormatGoCompileError(line, "")
 	}
 
-	// If no pattern matched, return original
-	return stderr
+	// If no pattern matched, use fallback format
+	return codongerror.FormatFallbackError(stderr)
 }
