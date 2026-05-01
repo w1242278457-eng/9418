@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -656,4 +658,352 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// ParseErrorInfo contains parsed information from a parser error string.
+type ParseErrorInfo struct {
+	Line       int
+	Column     int
+	Message    string
+	Expected   string
+	Got        string
+	ErrorCode  string
+	ErrorType  string
+	FixSuggestion string
+}
+
+// ParseParserError parses a parser error string into structured info.
+// Parser errors format: "line X: expected Y, got Z" or "line X: message"
+func ParseParserError(errStr string) *ParseErrorInfo {
+	info := &ParseErrorInfo{
+		Line:      1,
+		Column:    1,
+		ErrorCode: E1001_SYNTAX_ERROR,
+		ErrorType: "语法错误",
+	}
+
+	// Extract line number
+	lineRe := lineNumberRegexp()
+	if matches := lineRe.FindStringSubmatch(errStr); len(matches) > 1 {
+		if lineNum, err := strconv.Atoi(matches[1]); err == nil {
+			info.Line = lineNum
+		}
+	}
+
+	// Parse "expected Y, got Z" pattern
+	expectedRe := expectedGotRegexp()
+	if matches := expectedRe.FindStringSubmatch(errStr); len(matches) > 2 {
+		info.Expected = matches[1]
+		info.Got = matches[2]
+
+		// Classify based on expected/got
+		classifyByToken(info)
+	}
+
+	// Clean up message - remove "line X: " prefix
+	msg := errStr
+	if idx := strings.Index(msg, ": "); idx != -1 {
+		msg = strings.TrimSpace(msg[idx+1:])
+	}
+	info.Message = msg
+
+	// Classify based on message content
+	classifyByMessage(info)
+
+	// Generate fix suggestion
+	info.FixSuggestion = generateFixSuggestion(info)
+
+	return info
+}
+
+func lineNumberRegexp() *regexp.Regexp {
+	return regexp.MustCompile(`line (\d+)`)
+}
+
+func expectedGotRegexp() *regexp.Regexp {
+	return regexp.MustCompile(`expected ([^,]+), got ([^)]+)`)
+}
+
+// classifyByToken classifies error based on expected/got tokens.
+func classifyByToken(info *ParseErrorInfo) {
+	expected := strings.ToLower(info.Expected)
+	got := strings.ToLower(info.Got)
+
+	switch {
+	case expected == "rparen" || expected == ")":
+		info.ErrorCode = E1007_MISSING_PAREN
+		info.ErrorType = "缺少圆括号"
+	case expected == "rbrace" || expected == "}":
+		info.ErrorCode = E1008_MISSING_BRACE
+		info.ErrorType = "缺少大括号"
+	case expected == "rbracket" || expected == "]":
+		info.ErrorCode = E1009_MISSING_BRACKET
+		info.ErrorType = "缺少方括号"
+	case got == "eof":
+		info.ErrorCode = E1010_UNEXPECTED_TOKEN
+		info.ErrorType = "意外的文件结束"
+	case strings.Contains(got, "ident") || strings.Contains(got, "identifier"):
+		info.ErrorCode = E1010_UNEXPECTED_TOKEN
+		info.ErrorType = "意外的标识符"
+	default:
+		info.ErrorCode = E1010_UNEXPECTED_TOKEN
+		info.ErrorType = "意外的符号"
+	}
+}
+
+// classifyByMessage classifies error based on message content.
+func classifyByMessage(info *ParseErrorInfo) {
+	msg := strings.ToLower(info.Message)
+
+	switch {
+	case strings.Contains(msg, "var") && strings.Contains(msg, "not a codong keyword"):
+		info.ErrorCode = E1001_SYNTAX_ERROR
+		info.ErrorType = "不支持的语法"
+	case strings.Contains(msg, "let") && strings.Contains(msg, "not a codong keyword"):
+		info.ErrorCode = E1001_SYNTAX_ERROR
+		info.ErrorType = "不支持的语法"
+	case strings.Contains(msg, "invalid assignment target"):
+		info.ErrorCode = E1012_INVALID_ASSIGNMENT
+		info.ErrorType = "无效的赋值"
+	case strings.Contains(msg, "expected catch"):
+		info.ErrorCode = E1008_MISSING_BRACE
+		info.ErrorType = "缺少 catch 块"
+	case strings.Contains(msg, "expected 'from'"):
+		info.ErrorCode = E1010_UNEXPECTED_TOKEN
+		info.ErrorType = "缺少 from 关键字"
+	case strings.Contains(msg, "no prefix parse function"):
+		info.ErrorCode = E1010_UNEXPECTED_TOKEN
+		info.ErrorType = "无法解析的符号"
+	case strings.Contains(msg, "could not parse") && strings.Contains(msg, "as number"):
+		info.ErrorCode = E1001_SYNTAX_ERROR
+		info.ErrorType = "数字格式错误"
+	}
+}
+
+// generateFixSuggestion generates a fix suggestion based on error info.
+func generateFixSuggestion(info *ParseErrorInfo) string {
+	switch info.ErrorCode {
+	case E1007_MISSING_PAREN:
+		return "检查是否缺少右括号 `)`，确保所有左括号都有对应的右括号"
+	case E1008_MISSING_BRACE:
+		return "检查是否缺少右大括号 `}`，确保所有左大括号都有对应的右大括号"
+	case E1009_MISSING_BRACKET:
+		return "检查是否缺少右方括号 `]`，确保所有左方括号都有对应的右方括号"
+	case E1010_UNEXPECTED_TOKEN:
+		if strings.ToLower(info.Got) == "eof" {
+			return "代码在预期结束前就结束了，检查是否缺少闭合符号或语句不完整"
+		}
+		return fmt.Sprintf("此处出现了意外的符号 '%s'，检查语法是否正确", info.Got)
+	case E1012_INVALID_ASSIGNMENT:
+		return "赋值操作符左边必须是变量名、属性访问或索引访问"
+	case E1001_SYNTAX_ERROR:
+		if strings.Contains(info.Message, "var") || strings.Contains(info.Message, "let") {
+			return "Codong 不使用 `var` 或 `let` 声明变量，直接赋值即可: x = value"
+		}
+		if strings.Contains(info.Message, "could not parse") {
+			return "检查数字格式是否正确"
+		}
+		return "检查语法是否正确"
+	default:
+		return ""
+	}
+}
+
+// FormatThreeSection formats an error in the standard three-section format:
+// 1. Error type/code
+// 2. Source location (line/col + code snippet + pointer)
+// 3. Fix suggestion
+func FormatThreeSection(code, errorType, message string, line, col int, sourceLine string, fix string) string {
+	var builder strings.Builder
+
+	// Section 1: Error type/code
+	builder.WriteString(colorRed(colorBold("错误")) + " ")
+	builder.WriteString(colorCyan(errorType))
+	builder.WriteString(colorDim(fmt.Sprintf(" [%s]", code)))
+	if line > 0 {
+		builder.WriteString(colorDim(fmt.Sprintf(" (第 %d 行)", line)))
+	}
+	builder.WriteString("\n\n")
+
+	// Section 2: Source location with code snippet
+	if sourceLine != "" && line > 0 {
+		// Line number prefix
+		linePrefix := fmt.Sprintf("%4d | ", line)
+		builder.WriteString(colorDim(linePrefix))
+		builder.WriteString(sourceLine)
+		builder.WriteString("\n")
+
+		// Pointer
+		pointerPrefix := strings.Repeat(" ", len(linePrefix)-1)
+		if col > 0 && col <= len(sourceLine)+1 {
+			pointerPrefix += strings.Repeat(" ", col-1)
+		}
+		pointerPrefix += colorRed("^")
+		builder.WriteString(pointerPrefix)
+		builder.WriteString("\n\n")
+	}
+
+	// Message
+	if message != "" {
+		builder.WriteString(colorBold("说明: "))
+		builder.WriteString(message)
+		builder.WriteString("\n")
+	}
+
+	// Section 3: Fix suggestion
+	if fix != "" {
+		builder.WriteString("\n")
+		builder.WriteString(colorGreen(colorBold("建议: ")))
+		builder.WriteString(fix)
+		builder.WriteString("\n")
+	}
+
+	return builder.String()
+}
+
+// FormatGoCompileError formats a Go compile error into user-friendly format.
+// This is used when Go compilation fails (e.g., undefined variable in run mode).
+func FormatGoCompileError(goErrorMsg, codongSource string) string {
+	// Parse Go error: "./main.go:123:45: undefined: xyz"
+	// Or: "./main.go:123:45: other error"
+
+	info := &RuntimeError{
+		Code:    E1001_SYNTAX_ERROR,
+		Message: goErrorMsg,
+	}
+
+	// Try to extract line:col from Go error
+	lineColRe := regexp.MustCompile(`main\.go:(\d+):(\d+):\s*(.+)`)
+	if matches := lineColRe.FindStringSubmatch(goErrorMsg); len(matches) >= 4 {
+		lineNum, _ := strconv.Atoi(matches[1])
+		colNum, _ := strconv.Atoi(matches[2])
+		msg := strings.TrimSpace(matches[3])
+
+		info.Line = lineNum
+		info.Column = colNum
+		info.Message = msg
+
+		// Classify based on message
+		switch {
+		case strings.Contains(msg, "undefined:"):
+			varName := strings.TrimSpace(strings.TrimPrefix(msg, "undefined:"))
+			info.VarName = varName
+
+			// Check for common user mistakes
+			switch varName {
+			case "_len", "len":
+				info.Code = E1004_UNDEFINED_FUNC
+				info.Message = "len() 不是 Codong 内置函数"
+				info.Fix = "使用 .len() 方法代替: items.len()"
+			case "console":
+				info.Code = E1004_UNDEFINED_FUNC
+				info.Message = "console.log() 不是 Codong 内置函数"
+				info.Fix = "使用 print() 代替: print(\"你的消息\")"
+			case "log":
+				info.Code = E1004_UNDEFINED_FUNC
+				info.Message = "log() 不是 Codong 内置函数"
+				info.Fix = "使用 print() 代替: print(\"你的消息\")"
+			default:
+				info.Code = E1003_UNDEFINED_VAR
+				info.Message = fmt.Sprintf("变量 '%s' 未定义", varName)
+				info.Fix = fmt.Sprintf("在使用前声明变量: %s = value", varName)
+			}
+
+		case strings.Contains(msg, "declared and not used:"):
+			varName := strings.TrimSpace(strings.TrimPrefix(msg, "declared and not used:"))
+			info.Code = E1001_SYNTAX_ERROR
+			info.Message = fmt.Sprintf("变量 '%s' 声明但未使用", varName)
+			info.Fix = fmt.Sprintf("使用该变量或删除声明: %s", varName)
+
+		case strings.Contains(msg, "too many return values"):
+			info.Code = E1001_SYNTAX_ERROR
+			info.Message = "返回值数量不匹配"
+			info.Fix = "检查函数返回值数量是否与定义一致"
+
+		case strings.Contains(msg, "cannot use"):
+			info.Code = E1002_TYPE_MISMATCH
+			info.Message = "类型不匹配"
+			info.Fix = "检查变量类型是否正确"
+		}
+	}
+
+	// Extract source line if available
+	if codongSource != "" && info.Line > 0 {
+		// Note: Go line numbers may not map directly to Codong line numbers
+		// because of the runtime wrapper. We need to be careful here.
+		// For now, we'll just use what we have.
+		lines := strings.Split(codongSource, "\n")
+		if info.Line <= len(lines) {
+			info.SourceLine = lines[info.Line-1]
+		}
+	}
+
+	return FormatRuntimeError(info)
+}
+
+// FormatFallbackError formats any unrecognized error into a readable format.
+// This ensures we never pass raw Go errors directly to the user.
+func FormatFallbackError(errMsg string) string {
+	return FormatThreeSection(
+		E9003_PANIC,
+		"运行时错误",
+		errMsg,
+		0, 1,
+		"",
+		"检查代码逻辑是否正确，或查看详细错误信息",
+	)
+}
+
+// FormatEvalError formats an interpreter error (eval mode) consistently.
+func FormatEvalError(errCode, message string, line int, sourceLine, fix string) string {
+	errorType := ErrorTypeDescription(errCode)
+	if errorType == "错误" {
+		errorType = "解释器错误"
+	}
+	return FormatThreeSection(errCode, errorType, message, line, 1, sourceLine, fix)
+}
+
+// TokenDisplayName returns a human-readable name for a token type.
+func TokenDisplayName(token string) string {
+	token = strings.ToUpper(strings.TrimSpace(token))
+	switch token {
+	case "RPAREN", ")":
+		return "右括号 `)`"
+	case "LPAREN", "(":
+		return "左括号 `(`"
+	case "RBRACE", "}":
+		return "右大括号 `}`"
+	case "LBRACE", "{":
+		return "左大括号 `{`"
+	case "RBRACKET", "]":
+		return "右方括号 `]`"
+	case "LBRACKET", "[":
+		return "左方括号 `[`"
+	case "IDENT", "IDENTIFIER":
+		return "标识符"
+	case "NUMBER":
+		return "数字"
+	case "STRING":
+		return "字符串"
+	case "EOF":
+		return "文件结束"
+	case "NEWLINE":
+		return "换行符"
+	case "SEMICOLON", ";":
+		return "分号"
+	case "COMMA", ",":
+		return "逗号"
+	case "ASSIGN", "=":
+		return "赋值符 `=`"
+	case "PLUS", "+":
+		return "加号 `+`"
+	case "MINUS", "-":
+		return "减号 `-`"
+	case "ASTERISK", "*":
+		return "乘号 `*`"
+	case "SLASH", "/":
+		return "除号 `/`"
+	default:
+		return fmt.Sprintf("符号 `%s`", token)
+	}
 }

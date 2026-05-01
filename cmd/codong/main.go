@@ -12,6 +12,7 @@ import (
 	"github.com/codong-lang/codong/engine/lexer"
 	"github.com/codong-lang/codong/engine/parser"
 	"github.com/codong-lang/codong/engine/runner"
+	"github.com/codong-lang/codong/stdlib/codongerror"
 )
 
 var validProjectName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -129,15 +130,27 @@ func evalFile(path string, scriptArgs []string) {
 		writeJSONError("fs", "E5001_FILE_NOT_FOUND", "file not found: "+path, "check file path")
 		os.Exit(1)
 	}
+	sourceStr := string(source)
 
-	l := lexer.New(string(source))
+	l := lexer.New(sourceStr)
 	p := parser.New(l)
 	program := p.ParseProgram()
 
 	if len(p.Errors()) > 0 {
 		for _, e := range p.Errors() {
-			fmt.Fprintf(os.Stderr, "[E1001_SYNTAX_ERROR] %s\n", e)
-			fmt.Fprintln(os.Stderr, "  fix: check syntax")
+			// Parse and format using the unified three-section format
+			info := codongerror.ParseParserError(e)
+			sourceLine := codongerror.ExtractLineFromSource(sourceStr, info.Line)
+			formatted := codongerror.FormatThreeSection(
+				info.ErrorCode,
+				info.ErrorType,
+				info.Message,
+				info.Line,
+				info.Column,
+				sourceLine,
+				info.FixSuggestion,
+			)
+			fmt.Fprintln(os.Stderr, formatted)
 		}
 		os.Exit(2)
 	}
@@ -157,7 +170,12 @@ func evalFile(path string, scriptArgs []string) {
 	result := interp.Eval(program, env)
 
 	if errObj, ok := result.(*interpreter.ErrorObject); ok {
-		fmt.Fprintln(os.Stderr, errObj.Inspect())
+		// Use unified format for interpreter errors
+		errCode := errObj.Error.Code
+		errMsg := errObj.Error.Message
+		errFix := errObj.Error.Fix
+		formatted := codongerror.FormatEvalError(errCode, errMsg, 0, "", errFix)
+		fmt.Fprintln(os.Stderr, formatted)
 		os.Exit(1)
 	}
 
