@@ -3,17 +3,63 @@ package codongerror
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 )
+
+// ANSI color codes for terminal output
+const (
+	ColorReset   = "\033[0m"
+	ColorRed     = "\033[31m"
+	ColorGreen   = "\033[32m"
+	ColorYellow  = "\033[33m"
+	ColorBlue    = "\033[34m"
+	ColorMagenta = "\033[35m"
+	ColorCyan    = "\033[36m"
+	ColorBold    = "\033[1m"
+	ColorDim     = "\033[2m"
+)
+
+var UseColors = true
+
+func init() {
+	// Disable colors if not in a terminal or on Windows (simplified check)
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		UseColors = false
+	}
+}
+
+func color(code, text string) string {
+	if !UseColors {
+		return text
+	}
+	return code + text + ColorReset
+}
+
+func colorRed(text string) string     { return color(ColorRed, text) }
+func colorGreen(text string) string   { return color(ColorGreen, text) }
+func colorYellow(text string) string  { return color(ColorYellow, text) }
+func colorBlue(text string) string    { return color(ColorBlue, text) }
+func colorMagenta(text string) string { return color(ColorMagenta, text) }
+func colorCyan(text string) string    { return color(ColorCyan, text) }
+func colorBold(text string) string    { return color(ColorBold, text) }
+func colorDim(text string) string     { return color(ColorDim, text) }
 
 // Stage 1 error codes
 const (
 	// E1xxx - Syntax/Type errors
-	E1001_SYNTAX_ERROR     = "E1001_SYNTAX_ERROR"
-	E1002_TYPE_MISMATCH    = "E1002_TYPE_MISMATCH"
-	E1003_UNDEFINED_VAR    = "E1003_UNDEFINED_VAR"
-	E1004_UNDEFINED_FUNC   = "E1004_UNDEFINED_FUNC"
-	E1005_INVALID_ARGUMENT = "E1005_INVALID_ARGUMENT"
+	E1001_SYNTAX_ERROR        = "E1001_SYNTAX_ERROR"
+	E1002_TYPE_MISMATCH       = "E1002_TYPE_MISMATCH"
+	E1003_UNDEFINED_VAR       = "E1003_UNDEFINED_VAR"
+	E1004_UNDEFINED_FUNC      = "E1004_UNDEFINED_FUNC"
+	E1005_INVALID_ARGUMENT    = "E1005_INVALID_ARGUMENT"
+	E1006_INDEX_ERROR         = "E1006_INDEX_ERROR"
+	E1007_MISSING_PAREN       = "E1007_MISSING_PAREN"
+	E1008_MISSING_BRACE       = "E1008_MISSING_BRACE"
+	E1009_MISSING_BRACKET     = "E1009_MISSING_BRACKET"
+	E1010_UNEXPECTED_TOKEN    = "E1010_UNEXPECTED_TOKEN"
+	E1011_DUPLICATE_DECL      = "E1011_DUPLICATE_DECL"
+	E1012_INVALID_ASSIGNMENT  = "E1012_INVALID_ASSIGNMENT"
 
 	// E2xxx - Database errors
 	E2001_NOT_FOUND              = "E2001_NOT_FOUND"
@@ -301,4 +347,313 @@ func sourceFromCode(code string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// ErrorTypeDescription returns a human-readable description for an error code.
+func ErrorTypeDescription(code string) string {
+	switch code {
+	case E1001_SYNTAX_ERROR:
+		return "语法错误"
+	case E1002_TYPE_MISMATCH:
+		return "类型不匹配"
+	case E1003_UNDEFINED_VAR:
+		return "未定义的变量"
+	case E1004_UNDEFINED_FUNC:
+		return "未定义的函数"
+	case E1005_INVALID_ARGUMENT:
+		return "无效的参数"
+	case E1006_INDEX_ERROR:
+		return "索引越界"
+	case E1007_MISSING_PAREN:
+		return "缺少括号"
+	case E1008_MISSING_BRACE:
+		return "缺少大括号"
+	case E1009_MISSING_BRACKET:
+		return "缺少方括号"
+	case E1010_UNEXPECTED_TOKEN:
+		return "意外的符号"
+	case E1011_DUPLICATE_DECL:
+		return "重复声明"
+	case E1012_INVALID_ASSIGNMENT:
+		return "无效的赋值"
+	case E2001_NOT_FOUND:
+		return "记录未找到"
+	case E2002_CONNECTION_FAILED:
+		return "数据库连接失败"
+	case E2003_QUERY_ERROR:
+		return "查询错误"
+	case E3001_TIMEOUT:
+		return "超时"
+	case E3003_HTTP_4XX:
+		return "客户端错误"
+	case E3004_HTTP_5XX:
+		return "服务器错误"
+	case E5001_FILE_NOT_FOUND:
+		return "文件未找到"
+	case E5002_PERMISSION_DENIED:
+		return "权限不足"
+	case E6001_PARSE_ERROR:
+		return "JSON 解析错误"
+	case E9002_STACK_OVERFLOW:
+		return "栈溢出"
+	case E9003_PANIC:
+		return "运行时错误"
+	default:
+		return "错误"
+	}
+}
+
+// ErrorIcon returns an emoji/icon for an error code.
+func ErrorIcon(code string) string {
+	switch code[:2] {
+	case "E1":
+		return "✏️"
+	case "E2":
+		return "🗄️"
+	case "E3":
+		return "🌐"
+	case "E4":
+		return "🤖"
+	case "E5":
+		return "📁"
+	case "E6":
+		return "📋"
+	case "E7":
+		return "⚙️"
+	case "E9":
+		return "💥"
+	default:
+		return "❌"
+	}
+}
+
+// ParseError contains detailed information about a parse error.
+type ParseError struct {
+	Line       int
+	Column     int
+	Message    string
+	Expected   string
+	Got        string
+	SourceLine string
+	SourceCode string
+}
+
+// FormatParseError formats a parse error with context and color.
+func FormatParseError(err *ParseError) string {
+	var builder strings.Builder
+
+	// Header
+	builder.WriteString(colorRed(colorBold("错误")) + " ")
+	builder.WriteString(colorCyan(ErrorTypeDescription(E1001_SYNTAX_ERROR)) + " ")
+	builder.WriteString(colorDim(fmt.Sprintf("(第 %d 行, 第 %d 列)", err.Line, err.Column)))
+	builder.WriteString("\n\n")
+
+	// Show source code context
+	if err.SourceLine != "" {
+		// Line number
+		lineNum := fmt.Sprintf("%4d | ", err.Line)
+		builder.WriteString(colorDim(lineNum))
+		builder.WriteString(err.SourceLine)
+		builder.WriteString("\n")
+
+		// Pointer
+		pointer := strings.Repeat(" ", len(lineNum)-1)
+		if err.Column > 0 {
+			pointer += strings.Repeat(" ", err.Column-1)
+		}
+		pointer += colorRed("^")
+		if err.Got != "" {
+			pointer += colorRed("  这里")
+		}
+		builder.WriteString(pointer)
+		builder.WriteString("\n\n")
+	}
+
+	// Message
+	builder.WriteString(colorBold("说明: "))
+	builder.WriteString(err.Message)
+	if err.Expected != "" && err.Got != "" {
+		builder.WriteString(colorDim(fmt.Sprintf("\n       期望: %s, 实际: %s", err.Expected, err.Got)))
+	}
+
+	// Fix suggestion
+	if fix := suggestFixForParseError(err); fix != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(colorGreen(colorBold("建议: ")))
+		builder.WriteString(fix)
+	}
+
+	return builder.String()
+}
+
+// suggestFixForParseError provides helpful fix suggestions.
+func suggestFixForParseError(err *ParseError) string {
+	msgLower := strings.ToLower(err.Message)
+	gotLower := strings.ToLower(err.Got)
+
+	switch {
+	case strings.Contains(msgLower, "expected") && strings.Contains(msgLower, "rparen"):
+		return "检查是否缺少右括号 `)`"
+	case strings.Contains(msgLower, "expected") && strings.Contains(msgLower, "rbrace"):
+		return "检查是否缺少右大括号 `}`"
+	case strings.Contains(msgLower, "expected") && strings.Contains(msgLower, "rbracket"):
+		return "检查是否缺少右方括号 `]`"
+	case strings.Contains(msgLower, "expected") && strings.Contains(msgLower, "identifier"):
+		return "这里需要一个变量名或函数名"
+	case strings.Contains(msgLower, "var") || strings.Contains(msgLower, "let"):
+		return "Codong 不使用 `var` 或 `let`，直接赋值即可: x = value"
+	case gotLower == ";" || strings.Contains(err.Got, ";"):
+		return "Codong 语句不需要分号结尾"
+	case strings.Contains(err.Message, "assignment"):
+		return "赋值操作符左边需要是变量名"
+	case strings.Contains(msgLower, "unexpected"):
+		return "检查此处的语法是否正确"
+	default:
+		return ""
+	}
+}
+
+// RuntimeError contains detailed information about a runtime error.
+type RuntimeError struct {
+	Code       string
+	Message    string
+	Line       int
+	Column     int
+	SourceLine string
+	Fix        string
+	VarName    string
+	FuncName   string
+}
+
+// FormatRuntimeError formats a runtime error with context and color.
+func FormatRuntimeError(err *RuntimeError) string {
+	var builder strings.Builder
+
+	// Header
+	icon := ErrorIcon(err.Code)
+	builder.WriteString(icon + " ")
+	builder.WriteString(colorRed(colorBold(ErrorTypeDescription(err.Code))))
+	if err.Line > 0 {
+		builder.WriteString(colorDim(fmt.Sprintf(" (第 %d 行)", err.Line)))
+	}
+	builder.WriteString("\n\n")
+
+	// Show source code context
+	if err.SourceLine != "" && err.Line > 0 {
+		lineNum := fmt.Sprintf("%4d | ", err.Line)
+		builder.WriteString(colorDim(lineNum))
+		builder.WriteString(err.SourceLine)
+		builder.WriteString("\n\n")
+	}
+
+	// Message
+	builder.WriteString(colorBold("说明: "))
+	if err.VarName != "" {
+		builder.WriteString(fmt.Sprintf("变量 '%s' 未定义", err.VarName))
+	} else if err.FuncName != "" {
+		builder.WriteString(fmt.Sprintf("函数 '%s' 未定义", err.FuncName))
+	} else {
+		builder.WriteString(err.Message)
+	}
+
+	// Fix suggestion
+	if err.Fix != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(colorGreen(colorBold("建议: ")))
+		builder.WriteString(err.Fix)
+	} else if err.VarName != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(colorGreen(colorBold("建议: ")))
+		builder.WriteString(fmt.Sprintf("在使用前声明变量: %s = value", err.VarName))
+	}
+
+	// Error code reference
+	builder.WriteString("\n\n")
+	builder.WriteString(colorDim(fmt.Sprintf("错误码: %s | 文档: codong.org/errors#%s", err.Code, err.Code)))
+
+	return builder.String()
+}
+
+// FormatErrorPretty formats an error in a human-readable, colored way.
+func FormatErrorPretty(err *CodongError) string {
+	var builder strings.Builder
+
+	// Header
+	icon := ErrorIcon(err.Code)
+	builder.WriteString(icon + " ")
+	builder.WriteString(colorRed(colorBold(err.Code)))
+	builder.WriteString(" ")
+	builder.WriteString(colorCyan(ErrorTypeDescription(err.Code)))
+	builder.WriteString("\n\n")
+
+	// Message
+	builder.WriteString(colorBold("消息: "))
+	builder.WriteString(err.Message)
+
+	// Fix
+	if err.Fix != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(colorGreen(colorBold("建议: ")))
+		builder.WriteString(err.Fix)
+	}
+
+	// Context
+	if len(err.Context) > 0 {
+		builder.WriteString("\n\n")
+		builder.WriteString(colorBold("上下文:\n"))
+		for k, v := range err.Context {
+			builder.WriteString(fmt.Sprintf("  %s: %v\n", k, v))
+		}
+	}
+
+	// Docs
+	builder.WriteString("\n")
+	builder.WriteString(colorDim(fmt.Sprintf("文档: %s", err.Docs)))
+
+	return builder.String()
+}
+
+// ExtractLineFromSource extracts a specific line from source code.
+func ExtractLineFromSource(source string, lineNum int) string {
+	lines := strings.Split(source, "\n")
+	if lineNum < 1 || lineNum > len(lines) {
+		return ""
+	}
+	return lines[lineNum-1]
+}
+
+// ExtractSourceContext extracts source code context around an error.
+func ExtractSourceContext(source string, lineNum, contextLines int) (before []string, current string, after []string) {
+	lines := strings.Split(source, "\n")
+	if lineNum < 1 || lineNum > len(lines) {
+		return nil, "", nil
+	}
+
+	zeroIdx := lineNum - 1
+	start := max(0, zeroIdx-contextLines)
+	end := min(len(lines), zeroIdx+contextLines+1)
+
+	for i := start; i < zeroIdx; i++ {
+		before = append(before, lines[i])
+	}
+	current = lines[zeroIdx]
+	for i := zeroIdx + 1; i < end; i++ {
+		after = append(after, lines[i])
+	}
+
+	return before, current, after
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
